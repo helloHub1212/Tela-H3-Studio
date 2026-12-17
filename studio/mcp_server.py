@@ -69,6 +69,7 @@ KIND_FOLDER_MAP: dict[str, str] = {
     "image": "images",
     "video": "videos",
     "swap": "swaps",
+    "upscale": "upscales",
 }
 _FOLDER_TO_KIND: dict[str, str] = {v: k for k, v in KIND_FOLDER_MAP.items()}
 
@@ -102,10 +103,12 @@ _FORBIDDEN_OUTPUT_KEYS = frozenset({
 })
 
 _SEED_MODES = ("random", "increment", "same")
-_VIDEO_SUBMODES = ("single", "multiref", "fl2va")
+_IMAGE_SUBMODES = ("standard", "inpaint")
+_VIDEO_SUBMODES = ("single", "multiref", "fl2va", "inpaint")
+_DIFF_DIFFUSION_MODES = ("auto", "on", "off")
 _SWAP_ENGINES = ("ref2va", "viggle_swap", "viggle_edit")
 _SWAP_DURATION_MODES = ("preview_5s", "full")
-_HISTORY_KINDS = ("", "image", "video", "swap")
+_HISTORY_KINDS = ("", "image", "video", "swap", "upscale")
 
 # ==============================================================================
 # 1. Token & Network Security Utilities
@@ -323,10 +326,24 @@ def configure_lan_firewall_rule(port: int, enable: bool = True) -> dict[str, Any
             f"{remove_stmt}; "
             f"New-NetFirewallRule -DisplayName '{_FIREWALL_RULE_NAME}' "
             f"-Direction Inbound -Protocol TCP -LocalPort {port_num} "
-            "-RemoteAddress LocalSubnet -Action Allow | Out-Null"
+            "-RemoteAddress LocalSubnet -Action Allow -ErrorAction Stop | Out-Null"
         )
     else:
-        ps_script = remove_stmt
+        ps_script = (
+            f"Remove-NetFirewallRule -DisplayName '{_FIREWALL_RULE_NAME}' "
+            "-ErrorAction Stop"
+        )
+
+    def _decode_ps_output(raw: Any) -> str:
+        if isinstance(raw, str):
+            return raw
+        if not raw:
+            return ""
+        data = bytes(raw)
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError:
+            return data.decode("gb18030", errors="replace")
 
     try:
         if _is_windows_admin():
@@ -337,20 +354,25 @@ def configure_lan_firewall_rule(port: int, enable: bool = True) -> dict[str, Any
                     "-ExecutionPolicy",
                     "Bypass",
                     "-Command",
-                    ps_script,
+                    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; " + ps_script,
                 ],
                 capture_output=True,
-                text=True,
+                text=False,
                 timeout=30,
                 check=False,
             )
         else:
             encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
             elevated_cmd = (
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+                "$ErrorActionPreference = 'Stop'; "
+                "try { "
                 "$p = Start-Process -FilePath powershell.exe "
                 f"-ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{encoded}' "
                 "-Verb RunAs -PassThru -Wait; "
-                "exit $p.ExitCode"
+                "if (-not $p) { exit 1 }; "
+                "exit $p.ExitCode "
+                "} catch { Write-Error $_.Exception.Message; exit 1 }"
             )
             proc = subprocess.run(
                 [
@@ -362,7 +384,7 @@ def configure_lan_firewall_rule(port: int, enable: bool = True) -> dict[str, Any
                     elevated_cmd,
                 ],
                 capture_output=True,
-                text=True,
+                text=False,
                 timeout=60,
                 check=False,
             )
@@ -372,7 +394,7 @@ def configure_lan_firewall_rule(port: int, enable: bool = True) -> dict[str, Any
         return {"ok": False, "message": f"无法启动 PowerShell 配置防火墙：{exc}"}
 
     if proc.returncode != 0:
-        err_text = (proc.stderr or proc.stdout or "").strip()
+        err_text = (_decode_ps_output(proc.stderr) or _decode_ps_output(proc.stdout) or "").strip()
         detail = f"：{err_text}" if err_text else ""
         return {"ok": False, "message": f"防火墙规则配置失败（退出码 {proc.returncode}）{detail}"}
 
@@ -433,7 +455,7 @@ def _parse_opaque_media_id(media_id: str) -> tuple[str, str]:
             raise ValueError(_OPAQUE_ID_ERR)
         prefix, rest = kind, sub_rel
 
-    if prefix not in ("upload", "image", "video", "swap"):
+    if prefix not in ("upload", "image", "video", "swap", "upscale"):
         raise ValueError(_OPAQUE_ID_ERR)
 
     if rest.startswith("/") or rest.endswith("/") or "//" in rest:
@@ -451,7 +473,7 @@ def _parse_opaque_media_id(media_id: str) -> tuple[str, str]:
 
 
 def resolve_opaque_media_id(media_id: str, upload_dir: Path, output_dir: Path) -> Path:
-    """Resolve an opaque media ID (``upload:``, ``image:``, ``video:``, ``swap:``) safely.
+    """Resolve an opaque media ID (``upload:``, ``image:``, ``video:``, ``swap:``, ``upscale:``) safely.
 
     Rejects raw host paths, path traversal, symlink escapes, and disallowed extensions.
     """
@@ -518,8 +540,9 @@ MCP_TOOL_SCHEMAS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "prompt": {"type": "string", "description": "正向画面提示词。"},
-                "aspect": {"type": "string", "description": "画幅比例，如 9:16、16:9、3:4、1:1。"},
+                "aspect": {"type": "string", "description": "画幅比例，如 9:16、16:9、21:9、3:4、1:1 或 custom（配合 size）。"},
                 "megapixels": {"type": "string", "description": "分辨率档位，如 4mp、8mp、16mp。"},
+                "size": {"type": "string", "description": "自定义 WxH 分辨率（当 aspect='custom' 时生效，自动对齐 32 倍数）。"},
                 "checkpoint": {"type": "string", "description": "底座模型名或 auto。"},
                 "lora": {"type": "string", "description": "LoRA 文件名或 none/auto。"},
                 "lora_strength": {"type": "number", "description": "LoRA 权重强度（-4.0 ~ 4.0）。"},
@@ -534,6 +557,34 @@ MCP_TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "items": {"type": "string"},
                     "description": "参考图受控媒体 ID 列表（upload:... / image:...）。",
                 },
+                "submode": {
+                    "type": "string",
+                    "enum": list(_IMAGE_SUBMODES),
+                    "description": "静帧模式：standard（文/图生图）或 inpaint（局部重绘/FaceFix）。",
+                },
+                "canvas_media_id": {"type": "string", "description": "局部重绘底图受控媒体 ID。"},
+                "mask_media_id": {"type": "string", "description": "黑白遮罩受控媒体 ID（白=重绘，黑=锁死）。"},
+                "mask_invert": {"type": "boolean", "description": "是否反转遮罩黑白区域。"},
+                "mask_grow": {"type": "integer", "minimum": 0, "maximum": 128, "description": "遮罩向外膨胀像素。"},
+                "mask_feather": {"type": "integer", "minimum": 0, "maximum": 128, "description": "遮罩边缘羽化像素。"},
+                "denoise": {"type": "number", "description": "局部重绘去噪强度（0.05 ~ 1.0）。"},
+                "diff_diffusion": {
+                    "type": "string",
+                    "enum": list(_DIFF_DIFFUSION_MODES),
+                    "description": "差分重绘强度引导：auto / on / off。",
+                },
+                "facefix": {"type": "boolean", "description": "是否裁切遮罩边界高清重绘后贴回底图。"},
+                "color_match": {
+                    "type": "string",
+                    "enum": ["off", "reinhard"],
+                    "description": "图生图/重绘色彩还原：off（关闭）或 reinhard（按参考图/底图匹配色温与亮度分布）。",
+                },
+                "refmods": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "已编译 RefMod 模块名列表（name[:strength[:copies]]，禁止磁盘路径）。",
+                },
+                "gpu_limit": {"type": "integer", "minimum": 0, "maximum": 100, "description": "GPU 算力温控上限（0=不限，或 10~100）。"},
             },
             "required": ["prompt"],
             "additionalProperties": False,
@@ -541,7 +592,7 @@ MCP_TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "submit_video",
-        "description": "提交文生/图生/多参/首尾帧视频生成任务到渲染队列（仅支持受控媒体 ID 与白名单生成参数）。",
+        "description": "提交文生/图生/多视频合拍/首尾帧/局部重绘视频生成任务到渲染队列（仅支持受控媒体 ID 与白名单参数）。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -549,11 +600,12 @@ MCP_TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "submode": {
                     "type": "string",
                     "enum": list(_VIDEO_SUBMODES),
-                    "description": "视频模式：single / multiref / fl2va。",
+                    "description": "视频模式：single / multiref / fl2va / inpaint。",
                 },
-                "aspect": {"type": "string", "description": "画幅比例，如 16:9、9:16、1:1。"},
+                "aspect": {"type": "string", "description": "画幅比例，如 16:9、21:9、9:16、1:1 或 custom（配合 size）。"},
                 "megapixels": {"type": "string", "description": "分辨率档位，如 0.5、0.7、0.98、1.5。"},
-                "seconds": {"type": "number", "description": "目标视频时长（秒，1~60）。"},
+                "size": {"type": "string", "description": "自定义 WxH 分辨率（当 aspect='custom' 时生效，自动对齐 32 倍数）。"},
+                "seconds": {"type": "number", "description": "目标视频时长（秒，1~600）。"},
                 "checkpoint": {"type": "string", "description": "底座模型名或 auto。"},
                 "lora": {"type": "string", "description": "LoRA 文件名或 auto/none。"},
                 "lora_strength": {"type": "number", "description": "LoRA 权重强度（-4.0 ~ 4.0）。"},
@@ -569,8 +621,27 @@ MCP_TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "ref_media_ids": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "多参模式受控媒体 ID 列表。",
+                    "description": "多参模式受控媒体 ID 列表（最多 16 视频 + 9 图 + 1 音）。",
                 },
+                "canvas_media_id": {"type": "string", "description": "视频局部重绘底板受控媒体 ID。"},
+                "mask_media_id": {"type": "string", "description": "黑白遮罩图/视频受控媒体 ID。"},
+                "mask_invert": {"type": "boolean", "description": "是否反转遮罩。"},
+                "mask_grow": {"type": "integer", "minimum": 0, "maximum": 128, "description": "遮罩膨胀像素。"},
+                "mask_feather": {"type": "integer", "minimum": 0, "maximum": 128, "description": "遮罩羽化像素。"},
+                "denoise": {"type": "number", "description": "重绘去噪强度（0.05 ~ 1.0）。"},
+                "diff_diffusion": {
+                    "type": "string",
+                    "enum": list(_DIFF_DIFFUSION_MODES),
+                    "description": "差分重绘强度引导：auto / on / off。",
+                },
+                "facefix": {"type": "boolean", "description": "是否裁切高清重绘后贴回原视频（自动保留原音轨）。"},
+                "refmods": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "已编译 RefMod 模块名列表（name[:strength[:copies]]，禁止磁盘路径）。",
+                },
+                "window_blend": {"type": "string", "description": "长视频滑窗接缝策略：auto / pin[:carry] / warmup[:steps[:carry]] / average。"},
+                "gpu_limit": {"type": "integer", "minimum": 0, "maximum": 100, "description": "GPU 算力温控上限（0=不限，或 10~100）。"},
             },
             "required": ["prompt"],
             "additionalProperties": False,
@@ -578,11 +649,11 @@ MCP_TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "submit_swap",
-        "description": "提交视频换人 / 视频编辑任务（需提供受控角色图 ID 与驱动视频 ID）。",
+        "description": "提交视频换人 / 视频编辑任务（需提供受控角色图 ID 或 RefMod 与驱动视频 ID）。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "role_media_id": {"type": "string", "description": "目标角色图受控媒体 ID。"},
+                "role_media_id": {"type": "string", "description": "目标角色图受控媒体 ID（挂载视觉 RefMod 时可留空）。"},
                 "video_media_id": {"type": "string", "description": "驱动参考视频受控媒体 ID。"},
                 "swap_engine": {
                     "type": "string",
@@ -594,11 +665,17 @@ MCP_TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "items": {"type": "string"},
                     "description": "额外补充参考图受控媒体 ID 列表（最多 6 张）。",
                 },
+                "refmods": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "已编译 RefMod 模块名列表（Viggle Remake 支持零散图直出）。",
+                },
                 "target_desc": {"type": "string", "description": "原视频待替换主体描述。"},
                 "role_desc": {"type": "string", "description": "新角色外貌/服装特征描述。"},
                 "custom_prompt": {"type": "string", "description": "自定义补充提示词。"},
-                "aspect": {"type": "string", "description": "输出画幅比例或 auto。"},
+                "aspect": {"type": "string", "description": "输出画幅比例（如 auto、9:16、16:9、21:9 或 custom）。"},
                 "megapixels": {"type": "string", "description": "输出分辨率档位。"},
+                "size": {"type": "string", "description": "自定义 WxH 分辨率（当 aspect='custom' 时生效，自动对齐 32 倍数）。"},
                 "duration_mode": {
                     "type": "string",
                     "enum": list(_SWAP_DURATION_MODES),
@@ -611,20 +688,22 @@ MCP_TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "out_name": {"type": "string", "description": "可选输出文件前缀名。"},
                 "pins": {"type": "string", "description": "关键帧锚点配置。"},
                 "keyframe_until": {"type": "number", "description": "关键帧约束持续比例（0.0 ~ 1.0）。"},
+                "window_blend": {"type": "string", "description": "滑窗接缝策略：auto / pin[:carry] / warmup[:steps[:carry]] / average。"},
+                "gpu_limit": {"type": "integer", "minimum": 0, "maximum": 100, "description": "GPU 算力温控上限（0=不限，或 10~100）。"},
             },
-            "required": ["role_media_id", "video_media_id"],
+            "required": ["video_media_id"],
             "additionalProperties": False,
         },
     },
     {
         "name": "extract_last_frame",
-        "description": "从已完成的视频或换人产物（video:<rel> / swap:<rel>）提取末帧图像，返回可用于续镜的 upload:... 媒体 ID。",
+        "description": "从已完成的视频、换人或超分产物（video:<rel> / swap:<rel> / upscale:<rel>）提取末帧图像，返回可用于续镜的 upload:... 媒体 ID。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "output_id": {
                     "type": "string",
-                    "description": "产物 ID，格式必须为 video:<rel> 或 swap:<rel>。",
+                    "description": "产物 ID，格式必须为 video:<rel>、swap:<rel> 或 upscale:<rel>。",
                 },
             },
             "required": ["output_id"],
@@ -675,7 +754,7 @@ MCP_TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "enum": list(_HISTORY_KINDS),
                     "description": "按任务类型过滤：image / video / swap，留空表示全部。",
                 },
-                "status": {"type": "string", "description": "按状态过滤，如 done / error / cancelled。"},
+                "status": {"type": "string", "description": "按状态过滤，如 done / failed / canceled。"},
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
@@ -785,6 +864,44 @@ def _optional_float(args: dict[str, Any], key: str, min_v: float, max_v: float) 
     if not math.isfinite(fval) or not (min_v <= fval <= max_v):
         raise ValueError(f"参数 {key} 必须在 {min_v} 到 {max_v} 之间")
     return fval
+
+
+def _optional_bool(args: dict[str, Any], key: str) -> bool | None:
+    if key not in args or args[key] is None:
+        return None
+    val = args[key]
+    if not isinstance(val, bool):
+        raise ValueError(f"参数 {key} 必须为布尔值")
+    return val
+
+
+def _validate_safe_refmod_list(args: dict[str, Any], max_items: int = 8) -> list[str] | None:
+    if "refmods" not in args or args["refmods"] is None:
+        return None
+    raw = args["refmods"]
+    if not isinstance(raw, list):
+        raise ValueError("参数 refmods 必须为字符串列表")
+    if len(raw) > max_items:
+        raise ValueError(f"参数 refmods 最多允许 {max_items} 项")
+    cleaned: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError("参数 refmods 各项必须为非空模块名")
+        safe = _validate_safe_model_ref(item.strip(), "refmods")
+        if "/" in safe:
+            raise ValueError("参数 refmods 仅支持裸模块名 (name[:strength[:copies]])")
+        cleaned.append(safe)
+    return cleaned
+
+
+def _validate_window_blend_opt(args: dict[str, Any]) -> str | None:
+    val = _optional_str(args, "window_blend", max_len=64)
+    if val is None:
+        return None
+    low = val.lower()
+    if not re.match(r"^(auto|average|pin(?::(?:auto|full|\d+))?|warmup(?::(?:auto|\d+)(?::(?:auto|\d+))?)?)$", low):
+        raise ValueError("参数 window_blend 仅支持 auto / average / pin[:carry] / warmup[:steps[:carry]]")
+    return low
 
 
 def _validate_safe_model_ref(val: str, key: str) -> str:
@@ -910,10 +1027,15 @@ def _handle_submit_image(bridge: McpBridge, args: dict[str, Any]) -> dict[str, A
     _reject_unexpected_keys(args, _SUBMIT_IMAGE_ALLOWED_KEYS, "submit_image")
     payload: dict[str, Any] = {"prompt": _require_str(args, "prompt")}
 
-    for str_key in ("aspect", "megapixels"):
+    v_submode = _optional_enum(args, "submode", _IMAGE_SUBMODES)
+    if v_submode is not None:
+        payload["submode"] = v_submode
+    for str_key in ("aspect", "megapixels", "size", "color_match"):
         v = _optional_str(args, str_key, max_len=64)
         if v is not None:
-            payload[str_key] = v
+            if str_key == "color_match" and v.lower() not in ("off", "reinhard"):
+                raise ValueError("参数 color_match 须为 off 或 reinhard")
+            payload[str_key] = v.lower() if str_key == "color_match" else v
     for model_key in ("checkpoint", "lora"):
         v = _optional_str(args, model_key, max_len=256)
         if v is not None:
@@ -942,9 +1064,36 @@ def _handle_submit_image(bridge: McpBridge, args: dict[str, Any]) -> dict[str, A
     if v_seed_mode is not None:
         payload["seed_mode"] = v_seed_mode
 
+    for mid_key in ("canvas_media_id", "mask_media_id"):
+        mid = _validate_media_id_opt(args, mid_key, bridge, required=False)
+        if mid is not None:
+            payload[mid_key] = mid
+    for b_key in ("mask_invert", "facefix"):
+        bval = _optional_bool(args, b_key)
+        if bval is not None:
+            payload[b_key] = bval
+    for px_key in ("mask_grow", "mask_feather"):
+        pxv = _optional_int(args, px_key, 0, 128)
+        if pxv is not None:
+            payload[px_key] = pxv
+    v_denoise = _optional_float(args, "denoise", 0.05, 1.0)
+    if v_denoise is not None:
+        payload["denoise"] = v_denoise
+    v_dd = _optional_enum(args, "diff_diffusion", _DIFF_DIFFUSION_MODES)
+    if v_dd is not None:
+        payload["diff_diffusion"] = v_dd
+    v_glim = _optional_int(args, "gpu_limit", 0, 100)
+    if v_glim is not None:
+        if 0 < v_glim < 10:
+            raise ValueError("参数 gpu_limit 须为 0（不限）或 10~100")
+        payload["gpu_limit"] = v_glim
+
     refs = _validate_media_id_list_opt(args, "ref_media_ids", bridge, max_items=12)
     if refs is not None:
         payload["ref_media_ids"] = refs
+    refmods = _validate_safe_refmod_list(args)
+    if refmods is not None:
+        payload["refmods"] = refmods
 
     return _sanitize_bridge_output(bridge.submit_image(payload))
 
@@ -956,10 +1105,12 @@ def _handle_submit_video(bridge: McpBridge, args: dict[str, Any]) -> dict[str, A
     v_submode = _optional_enum(args, "submode", _VIDEO_SUBMODES)
     if v_submode is not None:
         payload["submode"] = v_submode
-    for str_key in ("aspect", "megapixels"):
+    for str_key in ("aspect", "megapixels", "size", "color_match"):
         v = _optional_str(args, str_key, max_len=64)
         if v is not None:
-            payload[str_key] = v
+            if str_key == "color_match" and v.lower() not in ("off", "reinhard"):
+                raise ValueError("参数 color_match 须为 off 或 reinhard")
+            payload[str_key] = v.lower() if str_key == "color_match" else v
     for model_key in ("checkpoint", "lora"):
         v = _optional_str(args, model_key, max_len=256)
         if v is not None:
@@ -969,7 +1120,7 @@ def _handle_submit_video(bridge: McpBridge, args: dict[str, Any]) -> dict[str, A
     if v_out is not None:
         payload["out_name"] = _validate_out_name(v_out)
 
-    v_seconds = _optional_float(args, "seconds", 1.0, 60.0)
+    v_seconds = _optional_float(args, "seconds", 1.0, 600.0)
     if v_seconds is not None:
         payload["seconds"] = v_seconds
     v_lora_str = _optional_float(args, "lora_strength", -4.0, 4.0)
@@ -991,26 +1142,55 @@ def _handle_submit_video(bridge: McpBridge, args: dict[str, Any]) -> dict[str, A
     if v_seed_mode is not None:
         payload["seed_mode"] = v_seed_mode
 
-    for mid_key in ("single_media_id", "first_media_id", "last_media_id"):
+    for mid_key in ("single_media_id", "first_media_id", "last_media_id", "canvas_media_id", "mask_media_id"):
         mid = _validate_media_id_opt(args, mid_key, bridge, required=False)
         if mid is not None:
             payload[mid_key] = mid
 
-    refs = _validate_media_id_list_opt(args, "ref_media_ids", bridge, max_items=12)
+    for b_key in ("mask_invert", "facefix"):
+        bval = _optional_bool(args, b_key)
+        if bval is not None:
+            payload[b_key] = bval
+    for px_key in ("mask_grow", "mask_feather"):
+        pxv = _optional_int(args, px_key, 0, 128)
+        if pxv is not None:
+            payload[px_key] = pxv
+    v_denoise = _optional_float(args, "denoise", 0.05, 1.0)
+    if v_denoise is not None:
+        payload["denoise"] = v_denoise
+    v_dd = _optional_enum(args, "diff_diffusion", _DIFF_DIFFUSION_MODES)
+    if v_dd is not None:
+        payload["diff_diffusion"] = v_dd
+    v_wb = _validate_window_blend_opt(args)
+    if v_wb is not None:
+        payload["window_blend"] = v_wb
+    v_glim = _optional_int(args, "gpu_limit", 0, 100)
+    if v_glim is not None:
+        if 0 < v_glim < 10:
+            raise ValueError("参数 gpu_limit 须为 0（不限）或 10~100")
+        payload["gpu_limit"] = v_glim
+
+    refs = _validate_media_id_list_opt(args, "ref_media_ids", bridge, max_items=26)
     if refs is not None:
         payload["ref_media_ids"] = refs
+    refmods = _validate_safe_refmod_list(args)
+    if refmods is not None:
+        payload["refmods"] = refmods
 
     return _sanitize_bridge_output(bridge.submit_video(payload))
 
 
 def _handle_submit_swap(bridge: McpBridge, args: dict[str, Any]) -> dict[str, Any]:
     _reject_unexpected_keys(args, _SUBMIT_SWAP_ALLOWED_KEYS, "submit_swap")
-    role_mid = _validate_media_id_opt(args, "role_media_id", bridge, required=True)
+    refmods = _validate_safe_refmod_list(args)
+    role_mid = _validate_media_id_opt(args, "role_media_id", bridge, required=not bool(refmods))
     video_mid = _validate_media_id_opt(args, "video_media_id", bridge, required=True)
     payload: dict[str, Any] = {
-        "role_media_id": role_mid,
+        "role_media_id": role_mid or "",
         "video_media_id": video_mid,
     }
+    if refmods is not None:
+        payload["refmods"] = refmods
 
     v_engine = _optional_enum(args, "swap_engine", _SWAP_ENGINES)
     if v_engine is not None:
@@ -1023,7 +1203,7 @@ def _handle_submit_swap(bridge: McpBridge, args: dict[str, Any]) -> dict[str, An
         v = _optional_str(args, text_key, max_len=10000)
         if v is not None:
             payload[text_key] = v
-    for short_key in ("aspect", "megapixels", "pins"):
+    for short_key in ("aspect", "megapixels", "size", "pins"):
         v = _optional_str(args, short_key, max_len=256)
         if v is not None:
             payload[short_key] = v
@@ -1049,6 +1229,14 @@ def _handle_submit_swap(bridge: McpBridge, args: dict[str, Any]) -> dict[str, An
     v_kf = _optional_float(args, "keyframe_until", 0.0, 1.0)
     if v_kf is not None:
         payload["keyframe_until"] = v_kf
+    v_wb = _validate_window_blend_opt(args)
+    if v_wb is not None:
+        payload["window_blend"] = v_wb
+    v_glim = _optional_int(args, "gpu_limit", 0, 100)
+    if v_glim is not None:
+        if 0 < v_glim < 10:
+            raise ValueError("参数 gpu_limit 须为 0（不限）或 10~100")
+        payload["gpu_limit"] = v_glim
 
     return _sanitize_bridge_output(bridge.submit_swap(payload))
 
@@ -1057,8 +1245,8 @@ def _handle_extract_last_frame(bridge: McpBridge, args: dict[str, Any]) -> dict[
     _reject_unexpected_keys(args, frozenset({"output_id"}), "extract_last_frame")
     output_id = _require_str(args, "output_id", max_len=512)
     kind, rel = _parse_opaque_media_id(output_id)
-    if kind not in ("video", "swap"):
-        raise ValueError("extract_last_frame 仅支持 video:<rel> 或 swap:<rel> 格式的产物 ID")
+    if kind not in ("video", "swap", "upscale"):
+        raise ValueError("extract_last_frame 仅支持 video:<rel>、swap:<rel> 或 upscale:<rel> 格式的产物 ID")
     resolve_opaque_media_id(output_id, bridge.upload_dir, bridge.output_dir)
     return _sanitize_bridge_output(bridge.extract_last_frame(kind, rel))
 

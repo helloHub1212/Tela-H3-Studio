@@ -55,18 +55,42 @@ ALLOWED_DIR_PREFIXES: tuple[str, ...] = (
     "docs/",
 )
 
+H3_SKILL_BUNDLE_FILES: frozenset[str] = frozenset({
+    "studio/h3_prompt_skill.py",
+    "studio/skills/h3-prompt-writing/SKILL.md",
+    "studio/skills/h3-prompt-writing/references/base-en.txt",
+    "studio/skills/h3-prompt-writing/references/ref-en.txt",
+})
+
 REQUIRED_CORE_FILES: frozenset[str] = frozenset({
     "run_tela.py",
     "studio/__init__.py",
+    "studio/STUDIO_LICENSE.txt",
     "studio/app.py",
+    "studio/core/integrity_guard.py",
+    "studio/integrity_manifest.json",
+    "studio/fast_hf_downloader.py",
+    "studio/h3_prompt_skill.py",
+    "studio/skills/h3-prompt-writing/SKILL.md",
+    "studio/skills/h3-prompt-writing/references/base-en.txt",
+    "studio/skills/h3-prompt-writing/references/ref-en.txt",
     "studio/updater.py",
     "studio/i18n.py",
     "studio/model_registry.py",
+    "studio/task_queue.py",
+    "studio/mcp_server.py",
     "studio/bootstrap.ps1",
+    "studio/services/auto_shutdown.py",
+    "studio/services/completion_notify.py",
     "studio/static/index.html",
+    "studio/static/js/modals/anti-resale.js",
+    "studio/static/assets/author_avatar.png",
+    "studio/static/favicon.svg",
+    "studio/static/video_done.wav",
     "studio/static/i18n.js",
     "studio/static/i18n.css",
     "studio/static/locales/zh-CN.json",
+    "studio/static/locales/zh-TW.json",
     "studio/static/locales/en.json",
 })
 
@@ -76,6 +100,7 @@ FORBIDDEN_DIR_PREFIXES: tuple[str, ...] = (
     "outputs/",
     "python_embeded/",
     ".git/",
+    ".keys/",
     "__pycache__/",
     "node_modules/",
 )
@@ -85,6 +110,7 @@ FORBIDDEN_TOP_FILES: frozenset[str] = frozenset({
     "studio_recipes.json",
     "studio_prompts.json",
     "studio_task_history.json",
+    "studio_gallery_stars.json",
 })
 
 EXCLUDED_SUFFIXES: frozenset[str] = frozenset({
@@ -201,6 +227,8 @@ def is_allowed_update_relpath(raw_name: str) -> bool:
         return False
     if Path(rel).suffix.lower() in EXCLUDED_SUFFIXES:
         return False
+    if rel.lower().endswith(".private.json"):
+        return False
     if rel in FORBIDDEN_TOP_FILES:
         return False
     for bad in FORBIDDEN_DIR_PREFIXES:
@@ -246,6 +274,7 @@ def validate_update_archive(
         raise ValueError("下载的文件不是有效的 Zip 压缩包，已中止更新。")
 
     entries: list[str] = []
+    entry_sizes: dict[str, int] = {}
     total_uncompressed = 0
     with zipfile.ZipFile(archive_path, "r") as zf:
         bad_member = zf.testzip()
@@ -269,6 +298,7 @@ def validate_update_archive(
                 raise ValueError("更新包解压体积超出安全上限，已中止更新。")
 
             entries.append(rel)
+            entry_sizes[rel] = max(0, int(info.file_size))
 
     entry_set = set(entries)
     if not entry_set:
@@ -278,6 +308,23 @@ def validate_update_archive(
         missing = sorted(REQUIRED_CORE_FILES - entry_set)
         if missing:
             raise ValueError(f"更新包缺少核心程序文件：{', '.join(missing[:5])}")
+
+    # Enforce atomic completeness of the bundled H3 prompt skill (never accept partial skill bundles)
+    has_any_h3_skill = any(
+        f in H3_SKILL_BUNDLE_FILES or f.startswith("studio/skills/h3-prompt-writing/")
+        for f in entry_set
+    )
+    if has_any_h3_skill:
+        missing_skill = sorted(H3_SKILL_BUNDLE_FILES - entry_set)
+        if missing_skill:
+            raise ValueError(
+                f"更新包内的 H3 写词规范文件不完整，缺少：{', '.join(missing_skill)}"
+            )
+        empty_skill = sorted(f for f in H3_SKILL_BUNDLE_FILES if entry_sizes.get(f, 0) <= 0)
+        if empty_skill:
+            raise ValueError(
+                f"更新包内的 H3 写词规范文件为空：{', '.join(empty_skill)}"
+            )
 
     return {
         "sha256": actual_sha,
@@ -693,7 +740,12 @@ def collect_installed_whitelisted_files(root_dir: Path) -> list[tuple[Path, str]
     return items
 
 
-def create_backup(root_dir: Path, current_version: str) -> Path:
+def create_backup(
+    root_dir: Path,
+    current_version: str,
+    *,
+    protect: set[str] | None = None,
+) -> Path:
     paths = get_update_paths(root_dir)
     backups_dir = paths["backups_dir"]
     backups_dir.mkdir(parents=True, exist_ok=True)
@@ -713,20 +765,28 @@ def create_backup(root_dir: Path, current_version: str) -> Path:
             raise RuntimeError("备份当前版本失败：备份压缩包自检异常。")
 
     tmp.replace(dst)
-    prune_old_backups(root_dir, keep=MAX_BACKUPS)
+    prune_old_backups(root_dir, keep=MAX_BACKUPS, protect=protect)
     return dst
 
 
-def prune_old_backups(root_dir: Path, keep: int = MAX_BACKUPS) -> None:
+def prune_old_backups(
+    root_dir: Path,
+    keep: int = MAX_BACKUPS,
+    *,
+    protect: set[str] | None = None,
+) -> None:
     backups_dir = get_update_paths(root_dir)["backups_dir"]
     if not backups_dir.is_dir():
         return
+    protected_names = {str(x) for x in (protect or set()) if x}
     zips = sorted(
         [p for p in backups_dir.glob("backup_v*.zip") if p.is_file()],
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
     for old in zips[max(1, keep):]:
+        if old.name in protected_names:
+            continue
         try:
             old.unlink()
         except OSError:
@@ -918,6 +978,28 @@ def mark_last_result_seen(root_dir: Path) -> None:
         _write_last_result(root_dir, data)
 
 
+def _prune_empty_update_dirs(root_dir: Path) -> None:
+    """Remove empty subdirectories strictly under whitelisted update dirs (studio/, docs/)."""
+    root_resolved = root_dir.resolve()
+    for prefix in ALLOWED_DIR_PREFIXES:
+        base = root_dir / prefix.rstrip("/")
+        if not base.is_dir():
+            continue
+        base_resolved = base.resolve()
+        for dirpath, _dirnames, _filenames in os.walk(base, topdown=False):
+            cur = Path(dirpath)
+            cur_resolved = cur.resolve()
+            if cur_resolved == base_resolved:
+                continue
+            if not cur_resolved.is_relative_to(root_resolved):
+                continue
+            try:
+                if not any(cur.iterdir()):
+                    cur.rmdir()
+            except OSError:
+                pass
+
+
 def _restore_from_backup(root_dir: Path, backup_zip: Path, newly_created: list[Path]) -> None:
     for fp in newly_created:
         try:
@@ -926,6 +1008,7 @@ def _restore_from_backup(root_dir: Path, backup_zip: Path, newly_created: list[P
         except OSError:
             pass
     if not backup_zip.is_file():
+        _prune_empty_update_dirs(root_dir)
         return
     root_resolved = root_dir.resolve()
     with zipfile.ZipFile(backup_zip, "r") as zf:
@@ -943,6 +1026,7 @@ def _restore_from_backup(root_dir: Path, backup_zip: Path, newly_created: list[P
             with zf.open(member, "r") as src, open(tmp, "wb") as out:
                 shutil.copyfileobj(src, out)
             os.replace(tmp, dst)
+    _prune_empty_update_dirs(root_dir)
 
 
 def _clear_pycache(root_dir: Path) -> None:
@@ -1019,8 +1103,10 @@ def apply_pending_update(
         pending_file.unlink(missing_ok=True)
         return {"ok": False, "error": "更新暂存目录为空，已取消应用。"}
 
+    existing_whitelisted = {rel for _, rel in collect_installed_whitelisted_files(root_dir)}
     root_resolved = root_dir.resolve()
     newly_created: list[Path] = []
+    removed_rels: list[str] = []
 
     try:
         for src_fp, rel in staged_files:
@@ -1034,6 +1120,19 @@ def apply_pending_update(
             os.replace(tmp_fp, dst_fp)
             if not existed:
                 newly_created.append(dst_fp)
+
+        staged_rels = {rel for _, rel in staged_files}
+        stale_rels = sorted(existing_whitelisted - staged_rels)
+        for rel in stale_rels:
+            if not is_allowed_update_relpath(rel):
+                continue
+            stale_fp = (root_dir / rel).resolve()
+            if not stale_fp.is_relative_to(root_resolved):
+                raise ValueError(f"目标路径越界：{rel}")
+            if stale_fp.is_file():
+                stale_fp.unlink()
+                removed_rels.append(rel)
+        _prune_empty_update_dirs(root_dir)
     except Exception as exc:
         _restore_from_backup(root_dir, backup_zip, newly_created)
         pending_file.unlink(missing_ok=True)
@@ -1052,6 +1151,7 @@ def apply_pending_update(
         return res
 
     _clear_pycache(root_dir)
+    _prune_empty_update_dirs(root_dir)
 
     pip_ok = True
     if req_changed and not skip_pip:
@@ -1068,6 +1168,7 @@ def apply_pending_update(
         "from_version": from_ver,
         "to_version": to_ver,
         "file_count": len(staged_files),
+        "removed_count": len(removed_rels),
         "requirements_changed": req_changed,
         "pip_ok": pip_ok,
         "applied_at": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -1078,6 +1179,12 @@ def apply_pending_update(
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     parser = argparse.ArgumentParser(description="Tela Studio updater CLI helper.")
     parser.add_argument("--apply", action="store_true", help="Apply staged pending update.")
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
@@ -1086,7 +1193,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.apply:
         res = apply_pending_update(args.root.resolve(), skip_pip=args.skip_pip)
         if res.get("ok"):
-            print(f"[Tela Updater] Applied {res.get('action')}: v{res.get('from_version')} -> v{res.get('to_version')} ({res.get('file_count')} files)")
+            removed = int(res.get("removed_count") or 0)
+            removed_note = f", pruned {removed} stale" if removed else ""
+            print(f"[Tela Updater] Applied {res.get('action')}: v{res.get('from_version')} -> v{res.get('to_version')} ({res.get('file_count')} files{removed_note})")
             return 0
         print(f"[Tela Updater] Failed: {res.get('error')}", file=sys.stderr)
         return 1

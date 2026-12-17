@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import runpy
 import socket
 import subprocess
 import sys
@@ -22,7 +21,19 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 UPDATE_RESTART_EXIT_CODE = 42
 
 
+def _ensure_utf8_stdio() -> None:
+    os.environ["PYTHONUTF8"] = "1"
+    os.environ["PYTHONIOENCODING"] = "utf-8"
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def _ensure_root_path() -> None:
+    _ensure_utf8_stdio()
     if ROOT not in sys.path:
         sys.path.insert(0, ROOT)
     try:
@@ -38,8 +49,8 @@ def _pick_free_port(preferred: int = 17860) -> int:
     for port in range(preferred, preferred + 30):
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                if s.connect_ex(("127.0.0.1", port)) != 0:
-                    return port
+                s.bind(("127.0.0.1", port))
+                return port
         except OSError:
             continue
     return preferred
@@ -47,22 +58,49 @@ def _pick_free_port(preferred: int = 17860) -> int:
 
 def _run_worker() -> None:
     _ensure_root_path()
-    runpy.run_module("studio.app", run_name="__main__", alter_sys=True)
+    from studio.app import main as _studio_main
+
+    _studio_main()
 
 
 def _apply_staged_update() -> int:
     updater_py = Path(ROOT) / "studio" / "updater.py"
     if not updater_py.is_file():
         return 1
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
     cmd = [sys.executable, str(updater_py), "--apply", "--root", ROOT]
-    proc = subprocess.run(cmd, cwd=ROOT)
+    proc = subprocess.run(cmd, cwd=ROOT, env=env)
     return int(proc.returncode)
+
+
+def _print_startup_banner() -> None:
+    try:
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    try:
+        from studio.core.integrity_guard import format_anti_resale_banner_lines
+
+        line1, line2 = format_anti_resale_banner_lines()
+    except Exception:
+        line1 = "  [正版免费声明] 本软件由原作者 Shawll (panxxpan) 永久免费开源发布：https://github.com/panxxpan/Tela-H3-Studio"
+        line2 = "  [严正防骗警告] 严禁任何渠道收费倒卖或付费整合包！如您花钱购买，您已被骗，请立即截图申请【仅退款】并举报卖家！"
+    print("\n--------------------------------------------------------")
+    print(line1)
+    print(line2)
+    print("--------------------------------------------------------")
 
 
 def _run_supervisor(extra_args: list[str]) -> int:
     _ensure_root_path()
+    _print_startup_banner()
     env = os.environ.copy()
     env["TELA_SUPERVISED"] = "1"
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
     if not env.get("TELA_PORT"):
         env["TELA_PORT"] = str(_pick_free_port(17860))
 

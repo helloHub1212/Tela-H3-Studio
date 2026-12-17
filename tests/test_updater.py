@@ -32,15 +32,36 @@ def _make_valid_release_zip(dst: Path, version_tag: str = "0.3.7", extra_files: 
         "run_tela.py": f"# run_tela v{version_tag}\n".encode("utf-8"),
         "启动Tela创作中台.bat": b"@echo off\r\ntitle Tela Studio\r\n",
         "studio/__init__.py": b"",
+        "studio/STUDIO_LICENSE.txt": (ROOT / "studio/STUDIO_LICENSE.txt").read_bytes(),
         "studio/app.py": f'STUDIO_VERSION = "{version_tag}"\n'.encode("utf-8"),
+        "studio/core/integrity_guard.py": (ROOT / "studio/core/integrity_guard.py").read_bytes(),
+        "studio/integrity_manifest.json": (ROOT / "studio/integrity_manifest.json").read_bytes(),
+        "studio/fast_hf_downloader.py": (ROOT / "studio/fast_hf_downloader.py").read_bytes(),
+        "studio/h3_prompt_skill.py": (ROOT / "studio/h3_prompt_skill.py").read_bytes(),
+        "studio/skills/h3-prompt-writing/SKILL.md": (ROOT / "studio/skills/h3-prompt-writing/SKILL.md").read_bytes(),
+        "studio/skills/h3-prompt-writing/references/base-en.txt": (
+            ROOT / "studio/skills/h3-prompt-writing/references/base-en.txt"
+        ).read_bytes(),
+        "studio/skills/h3-prompt-writing/references/ref-en.txt": (
+            ROOT / "studio/skills/h3-prompt-writing/references/ref-en.txt"
+        ).read_bytes(),
         "studio/updater.py": (ROOT / "studio/updater.py").read_bytes(),
         "studio/i18n.py": b"# i18n\n",
         "studio/model_registry.py": b"# registry\n",
+        "studio/task_queue.py": b"# task queue\n",
+        "studio/mcp_server.py": b"# mcp server\n",
         "studio/bootstrap.ps1": f"# Tela Studio v{version_tag}\n".encode("utf-8"),
+        "studio/services/auto_shutdown.py": b"# auto_shutdown\n",
+        "studio/services/completion_notify.py": b"# completion_notify\n",
         "studio/static/index.html": f"<title>Tela Studio v{version_tag}</title>\n".encode("utf-8"),
+        "studio/static/js/modals/anti-resale.js": b"// anti-resale\n",
+        "studio/static/assets/author_avatar.png": (ROOT / "studio/static/assets/author_avatar.png").read_bytes(),
+        "studio/static/favicon.svg": (ROOT / "studio/static/favicon.svg").read_bytes(),
+        "studio/static/video_done.wav": (ROOT / "studio/static/video_done.wav").read_bytes(),
         "studio/static/i18n.js": b"// i18n\n",
         "studio/static/i18n.css": b"/* css */\n",
         "studio/static/locales/zh-CN.json": b"{}\n",
+        "studio/static/locales/zh-TW.json": b"{}\n",
         "studio/static/locales/en.json": b"{}\n",
     }
     if extra_files:
@@ -440,7 +461,198 @@ class UpdaterSecurityAndLifecycleTests(unittest.TestCase):
             val = updater.validate_update_archive(built, expected_sha256=manifest["sha256"])
             self.assertEqual(val["sha256"], manifest["sha256"])
             self.assertIn("studio/updater.py", val["files"])
+            for rel in updater.H3_SKILL_BUNDLE_FILES:
+                self.assertIn(rel, val["files"])
+            self.assertNotIn("studio_config.json", val["files"])
+            self.assertFalse(any("__pycache__" in f or f.endswith(".pyc") for f in val["files"]))
             self.assertIn(manifest["sha256"], sums_file.read_text(encoding="utf-8"))
+
+            # Confirm `--verify` CLI passes on clean zip and rejects a zip leaking studio_config.json
+            self.assertEqual(build_release.main(["--verify", str(built)]), 0)
+            dirty_zip = Path(td) / "dirty.zip"
+            _make_valid_release_zip(dirty_zip, "0.4.9", extra_files={"studio_config.json": b"{}"})
+            with self.assertRaises(ValueError):
+                build_release.main(["--verify", str(dirty_zip)])
+
+    def test_validate_rejects_partial_h3_skill_bundle(self):
+        with TemporaryDirectory() as td:
+            # 1. Partial zip (require_core_files=False) with h3_prompt_skill.py but missing ref-en.txt
+            partial_code_only = Path(td) / "partial_code.zip"
+            with zipfile.ZipFile(partial_code_only, "w") as zf:
+                zf.writestr("studio/h3_prompt_skill.py", "# skill module\n")
+                zf.writestr("studio/skills/h3-prompt-writing/SKILL.md", "# skill\n")
+                zf.writestr("studio/skills/h3-prompt-writing/references/base-en.txt", "# base\n")
+            with self.assertRaises(ValueError):
+                updater.validate_update_archive(partial_code_only, require_core_files=False)
+
+            # 2. Partial zip with docs only (missing studio/h3_prompt_skill.py)
+            partial_docs_only = Path(td) / "partial_docs.zip"
+            with zipfile.ZipFile(partial_docs_only, "w") as zf:
+                zf.writestr("studio/skills/h3-prompt-writing/SKILL.md", "# skill\n")
+                zf.writestr("studio/skills/h3-prompt-writing/references/base-en.txt", "# base\n")
+                zf.writestr("studio/skills/h3-prompt-writing/references/ref-en.txt", "# ref\n")
+            with self.assertRaises(ValueError):
+                updater.validate_update_archive(partial_docs_only, require_core_files=False)
+
+            # 3. Zip containing an empty SKILL.md
+            empty_skill = Path(td) / "empty_skill.zip"
+            _make_valid_release_zip(
+                empty_skill,
+                "0.4.11",
+                extra_files={"studio/skills/h3-prompt-writing/SKILL.md": b""},
+            )
+            with self.assertRaises(ValueError):
+                updater.validate_update_archive(empty_skill, require_core_files=True)
+
+    def test_rollback_protects_oldest_backup_from_pruning(self):
+        with TemporaryDirectory() as td:
+            work = Path(td) / "studio_root"
+            work.mkdir(parents=True)
+            init_zip = Path(td) / "init.zip"
+            _make_valid_release_zip(init_zip, "0.4.7")
+            with zipfile.ZipFile(init_zip, "r") as zf:
+                zf.extractall(work)
+            backups_dir = updater.get_update_paths(work)["backups_dir"]
+            backups_dir.mkdir(parents=True, exist_ok=True)
+            b_names = ["backup_v0.4.6_20261209_120000.zip", "backup_v0.4.5_20261208_120000.zip", "backup_v0.4.4_20261207_120000.zip"]
+            for i, name in enumerate(b_names):
+                zp = backups_dir / name
+                ver = name.split("_v")[1].split("_")[0]
+                _make_valid_release_zip(zp, ver)
+                os.utime(zp, (1000 - i * 10, 1000 - i * 10))
+            oldest = b_names[-1]
+            with patch.object(studio_app, "ROOT_DIR", work), \
+                 patch.object(studio_app.TASKS, "running", False), \
+                 patch.object(studio_app.QUEUE_CTRL, "is_any_busy", return_value=False), \
+                 patch("studio.app.is_git_repo", return_value=False):
+                res = studio_app.api_update_rollback(studio_app.UpdateRollbackReq(backup_name=oldest))
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["to_version"], "0.4.4")
+            self.assertTrue((backups_dir / oldest).is_file(), "oldest rollback target must not be pruned")
+
+    def test_apply_and_rollback_prune_obsolete_whitelisted_submodules_while_preserving_user_data(self):
+        with TemporaryDirectory() as td:
+            root = Path(td) / "install"
+            root.mkdir()
+
+            # Install initial v0.4.15 with extra whitelisted submodules and docs subdir
+            old_extra = {
+                "studio/subpkg/old_mod.py": b"# old submodule\n",
+                "studio/static/js/old.js": b"// old frontend module\n",
+                "docs/old_sub/obsolete.md": b"# obsolete doc\n",
+            }
+            v415_zip = Path(td) / "v0.4.15.zip"
+            _make_valid_release_zip(v415_zip, "0.4.15", extra_files=old_extra)
+            with zipfile.ZipFile(v415_zip, "r") as zf:
+                zf.extractall(root)
+
+            # Simulate runtime __pycache__ inside obsolete subpkg to confirm empty-dir pruning still cleans up
+            obsolete_cache = root / "studio/subpkg/__pycache__"
+            obsolete_cache.mkdir(parents=True, exist_ok=True)
+            (obsolete_cache / "old_mod.cpython-312.pyc").write_bytes(b"PYC")
+
+            # User/runtime data that MUST remain 100% untouched
+            (root / "studio_config.json").write_text('{"llm_api_key":"keep-secret"}', encoding="utf-8")
+            (root / "studio_recipes.json").write_text('[{"id":"custom_recipe"}]', encoding="utf-8")
+            (root / "outputs").mkdir(parents=True, exist_ok=True)
+            (root / "outputs/user.mp4").write_bytes(b"USER_VIDEO_BYTES")
+            (root / "presets").mkdir(parents=True, exist_ok=True)
+            (root / "presets/custom.txt").write_text("keep-user-preset", encoding="utf-8")
+
+            backup_zip = updater.create_backup(root, "0.4.15")
+
+            # Build v0.5.0 zip without the old files, but with newly introduced submodules
+            new_extra = {
+                "studio/routes/new_route.py": b"# new route module\n",
+                "studio/static/js/new_app.js": b"// new frontend module\n",
+            }
+            v50_zip = Path(td) / "Tela-H3-Studio-v0.5.0.zip"
+            v50_sha = _make_valid_release_zip(v50_zip, "0.5.0", extra_files=new_extra)
+
+            updater.stage_archive_for_apply(
+                root,
+                v50_zip,
+                action="apply_update",
+                from_version="0.4.15",
+                to_version="0.5.0",
+                backup_zip=backup_zip,
+                expected_sha256=v50_sha,
+            )
+            res = updater.apply_pending_update(root, skip_pip=True)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["removed_count"], 3)
+
+            # Obsolete whitelisted files & now-empty subdirs pruned, root studio/ & docs/ preserved
+            self.assertFalse((root / "studio/subpkg/old_mod.py").exists())
+            self.assertFalse((root / "studio/subpkg").exists())
+            self.assertFalse((root / "studio/static/js/old.js").exists())
+            self.assertFalse((root / "docs/old_sub/obsolete.md").exists())
+            self.assertFalse((root / "docs/old_sub").exists())
+            self.assertTrue((root / "studio").is_dir())
+            self.assertTrue((root / "docs").is_dir())
+            self.assertTrue((root / "studio/routes/new_route.py").is_file())
+            self.assertTrue((root / "studio/static/js/new_app.js").is_file())
+
+            # User data 100% untouched
+            self.assertEqual((root / "studio_config.json").read_text(encoding="utf-8"), '{"llm_api_key":"keep-secret"}')
+            self.assertEqual((root / "studio_recipes.json").read_text(encoding="utf-8"), '[{"id":"custom_recipe"}]')
+            self.assertEqual((root / "outputs/user.mp4").read_bytes(), b"USER_VIDEO_BYTES")
+            self.assertEqual((root / "presets/custom.txt").read_text(encoding="utf-8"), "keep-user-preset")
+
+            # Roll back to pre-update backup: restores old files & prunes v0.5.0-only files/dirs
+            safety_bak = updater.create_backup(root, "0.5.0", protect={backup_zip.name})
+            updater.stage_archive_for_apply(
+                root,
+                backup_zip,
+                action="rollback",
+                from_version="0.5.0",
+                to_version="0.4.15",
+                backup_zip=safety_bak,
+            )
+            rb_res = updater.apply_pending_update(root, skip_pip=True)
+            self.assertTrue(rb_res["ok"], rb_res)
+            self.assertEqual(rb_res["removed_count"], 2)
+            self.assertEqual((root / "studio/subpkg/old_mod.py").read_bytes(), b"# old submodule\n")
+            self.assertEqual((root / "studio/static/js/old.js").read_bytes(), b"// old frontend module\n")
+            self.assertEqual((root / "docs/old_sub/obsolete.md").read_bytes(), b"# obsolete doc\n")
+            self.assertFalse((root / "studio/routes/new_route.py").exists())
+            self.assertFalse((root / "studio/routes").exists())
+            self.assertFalse((root / "studio/static/js/new_app.js").exists())
+
+            # User data still untouched after rollback
+            self.assertEqual((root / "studio_config.json").read_text(encoding="utf-8"), '{"llm_api_key":"keep-secret"}')
+            self.assertEqual((root / "studio_recipes.json").read_text(encoding="utf-8"), '[{"id":"custom_recipe"}]')
+            self.assertEqual((root / "outputs/user.mp4").read_bytes(), b"USER_VIDEO_BYTES")
+            self.assertEqual((root / "presets/custom.txt").read_text(encoding="utf-8"), "keep-user-preset")
+
+            # If pruning fails partway inside try:, automatic rollback restores deleted stale files & cleans new files
+            updater.stage_archive_for_apply(
+                root,
+                v50_zip,
+                action="apply_update",
+                from_version="0.4.15",
+                to_version="0.5.0",
+                backup_zip=backup_zip,
+                expected_sha256=v50_sha,
+            )
+            real_unlink = Path.unlink
+
+            def flaky_unlink(self_path: Path, missing_ok: bool = False) -> None:
+                if self_path.name == "old_mod.py":
+                    raise PermissionError("simulated locked stale file")
+                return real_unlink(self_path, missing_ok=missing_ok)
+
+            with patch.object(Path, "unlink", flaky_unlink):
+                fail_res = updater.apply_pending_update(root, skip_pip=True)
+
+            self.assertFalse(fail_res["ok"])
+            self.assertTrue(fail_res["rolled_back"])
+            self.assertEqual((root / "studio/subpkg/old_mod.py").read_bytes(), b"# old submodule\n")
+            self.assertEqual((root / "studio/static/js/old.js").read_bytes(), b"// old frontend module\n")
+            self.assertEqual((root / "docs/old_sub/obsolete.md").read_bytes(), b"# obsolete doc\n")
+            self.assertFalse((root / "studio/routes/new_route.py").exists())
+            self.assertFalse((root / "studio/routes").exists())
+            self.assertFalse((root / "studio/static/js/new_app.js").exists())
 
 
 if __name__ == "__main__":

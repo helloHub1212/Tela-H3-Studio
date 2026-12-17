@@ -2,13 +2,13 @@
 (() => {
   'use strict';
   const storageKey = 'tela.ui.language';
-  const languages = { 'zh-CN': '中文', en: 'English' };
+  const languages = { 'zh-CN': '简体中文', 'zh-TW': '繁體中文', en: 'English' };
   const han = /[\u3400-\u9fff]+/g;
   const attributes = ['title', 'placeholder', 'aria-label', 'alt', 'label'];
   const excluded = 'script,style,[data-i18n-skip],#pCliOut,#hudPre';
   const records = new WeakMap();
   const missing = new Set();
-  let language = 'zh-CN';
+  let language = /^zh-(?:tw|hant)(?:-|$)/i.test(globalThis.navigator?.language || '') ? 'zh-TW' : 'zh-CN';
   let dictionaries = {};
   let messagePatterns = {};
   let observer;
@@ -27,7 +27,7 @@
   }
   try {
     const saved = localStorage.getItem(storageKey);
-    if (Object.hasOwn(languages, saved)) language = saved;
+    if (Object.prototype.hasOwnProperty.call(languages, saved)) language = saved;
   } catch { /* Storage may be disabled; switching still works for this session. */ }
 
   function text(source) {
@@ -35,17 +35,22 @@
     if (language === 'zh-CN') return restore(source);
     const dictionary = dictionaries[language] || {};
     const trimmed = source.trim();
-    if (Object.hasOwn(dictionary, trimmed)) return restore(source.replace(trimmed, dictionary[trimmed]));
+    if (Object.prototype.hasOwnProperty.call(dictionary, trimmed)) return restore(source.replace(trimmed, dictionary[trimmed]));
     // File paths and filenames are data, even when they contain Chinese UI words.
     const saved = [];
-    source = source.replace(/(?:[A-Za-z]:[\\/]|https?:\/\/)[^\s<>"'）)]+|[^\s<>"'\\/]+\.(?:safetensors|gguf|json|png|jpg|jpeg|webp|mp4|mov|mkv|wav|mp3|flac|m4a|ogg)\b/gi,
+    source = source.replace(/(?:[A-Za-z]:[\\/]|https?:\/\/)[^\s<>"'）)，。：；！？、】》]+|[^\s<>"'\\/]+\.(?:safetensors|gguf|json|png|jpg|jpeg|webp|mp4|mov|mkv|wav|mp3|flac|m4a|ogg)\b/gi,
       value => { saved.push(value); return `\ue002${saved.length - 1}\ue003`; });
     // Prefer complete contextual messages, including when surrounded by icons or punctuation.
     const pattern = messagePatterns[language];
+    if (language === 'zh-TW') {
+      // Keep Chinese punctuation and spacing, and restore protected values verbatim.
+      const translated = pattern ? source.replace(pattern, key => dictionary[key] ?? key) : source;
+      return restore(translated).replace(/\ue002(\d+)\ue003/g, (_, index) => saved[index]);
+    }
     if (pattern) source = source.replace(pattern, message => dictionary[message]);
     // Technical terms, numbers and model identifiers stay intact between translated clauses.
     return restore(source.replace(han, phrase => {
-      if (Object.hasOwn(dictionary, phrase)) return ` ${dictionary[phrase]} `;
+      if (Object.prototype.hasOwnProperty.call(dictionary, phrase)) return ` ${dictionary[phrase]} `;
       missing.add(phrase);
       return phrase;
     }).replace(/，/g, ', ').replace(/。/g, '. ').replace(/：/g, ': ')
@@ -76,7 +81,7 @@
       }
       return;
     }
-    if (root.nodeType !== 1 || root.matches(excluded)) return;
+    if (root.nodeType !== 1 || root.closest(excluded)) return;
     for (const attr of attributes) {
       if (root.hasAttribute(attr)) {
         update(root, attr, () => root.getAttribute(attr), v => root.setAttribute(attr, v));
@@ -102,7 +107,7 @@
   }
 
   function setLanguage(next) {
-    if (!Object.hasOwn(languages, next)) return;
+    if (!Object.prototype.hasOwnProperty.call(languages, next)) return;
     language = next;
     try { localStorage.setItem(storageKey, language); } catch { /* Session-only fallback. */ }
     refresh();
@@ -123,7 +128,11 @@
     dictionaries[locale] = await response.json();
     const messages = Object.keys(dictionaries[locale]).filter(key => /[\u3400-\u9fff]/.test(key) && /[^\u3400-\u9fff]/.test(key));
     messages.sort((a, b) => b.length - a.length);
-    if (messages.length) messagePatterns[locale] = new RegExp(messages.map(key => key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'g');
+    if (messages.length || locale === 'zh-TW') {
+      const parts = messages.map(key => key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+      if (locale === 'zh-TW') parts.push('[\\u3400-\\u9fff]+');
+      messagePatterns[locale] = new RegExp(parts.join('|'), 'g');
+    }
   })).catch(error => {
     console.error(error);
     language = 'zh-CN';
