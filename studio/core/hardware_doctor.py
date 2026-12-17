@@ -690,8 +690,6 @@ def inspect_nvidia_driver(device: int | None = None) -> dict[str, Any]:
         "driver_warn": "",
         "message": "待检测",
     }
-    if os_mod.name != "nt":
-        return res
     if not app_attr("_find_nvidia_smi", _find_nvidia_smi)():
         res["driver_ok"] = False
         res["message"] = "未检测到 NVIDIA 显卡驱动（请先安装 NVIDIA 官方驱动 572+）"
