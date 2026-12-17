@@ -355,6 +355,11 @@ def api_open_folder() -> dict[str, Any]:
     out_dir = Path(app_attr("OUTPUT_DIR", OUTPUT_DIR))
     if os_mod.name == "nt":
         sub_mod.Popen(["explorer", str(out_dir)])
+    else:
+        import shutil
+        opener = shutil.which("xdg-open")
+        if opener:
+            sub_mod.Popen([opener, str(out_dir)])
     return {"ok": True, "path": str(out_dir)}
 
 

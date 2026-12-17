@@ -656,6 +656,9 @@ def _worker_fix_ffmpeg(force_upgrade: bool = False) -> dict[str, Any]:
                 except OSError:
                     pass
 
+    if os_mod.name != "nt":
+        raise RuntimeError("请在 Linux 上安装 FFmpeg（例如 sudo apt install ffmpeg）后重试。")
+
     if tasks is not None:
         tasks.log("尝试调用 winget 兜底安装 FFmpeg ...")
     rc = tasks.run_cmd([

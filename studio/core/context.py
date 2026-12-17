@@ -128,6 +128,72 @@ class StudioContext:
 
 DEFAULT_CONTEXT = StudioContext.from_studio_dir()
 
+
+def resolve_tela_executable() -> Path:
+    """Resolve the native engine across Windows and Linux layouts."""
+    name = "tela.exe" if os.name == "nt" else "tela"
+    candidates: list[Path] = []
+    env_exe = (os.environ.get("TELA_EXE") or "").strip()
+    if env_exe:
+        candidates.append(Path(env_exe).expanduser())
+    candidates.append(DEFAULT_CONTEXT.BIN_DIR / name)
+    env_root = (os.environ.get("TELA_ROOT") or "").strip()
+    if env_root:
+        candidates.extend([
+            Path(env_root).expanduser() / "bin" / name,
+            Path(env_root).expanduser() / name,
+        ])
+    candidates.extend([
+        DEFAULT_CONTEXT.ROOT_DIR / "bin" / name,
+        DEFAULT_CONTEXT.ROOT_DIR / "tela-linux-x86_64" / "bin" / name,
+        DEFAULT_CONTEXT.ROOT_DIR / "tela-windows-x86_64" / "bin" / name,
+        DEFAULT_CONTEXT.ROOT_DIR / "tela" / "bin" / name,
+    ])
+    for parent in list(DEFAULT_CONTEXT.ROOT_DIR.parents)[:3]:
+        candidates.extend([parent / "bin" / name, parent / "tela-linux-x86_64" / "bin" / name])
+    candidates.extend([Path.home() / "tela-linux-x86_64" / "bin" / name, Path("/opt") / "tela" / "bin" / name])
+    seen: set[str] = set()
+    for candidate in candidates:
+        key = str(candidate)
+        if key in seen:
+            continue
+        seen.add(key)
+        if candidate.is_file():
+            return candidate.resolve()
+    return DEFAULT_CONTEXT.BIN_DIR / name
+
+
+def tela_root_dir() -> Path:
+    env_root = (os.environ.get("TELA_ROOT") or "").strip()
+    if env_root:
+        return Path(env_root).expanduser().resolve()
+    if TELA_EXE.is_file():
+        return TELA_EXE.parent.parent
+    return DEFAULT_CONTEXT.ROOT_DIR
+
+
+def ensure_tela_library_path() -> list[Path]:
+    if os.name == "nt":
+        return []
+    lib_dir = tela_root_dir() / "lib"
+    dirs = [lib_dir] if lib_dir.is_dir() else []
+    if dirs:
+        current = [p for p in os.environ.get("LD_LIBRARY_PATH", "").split(os.pathsep) if p]
+        normalized = {p.rstrip("\\/") for p in current}
+        add = [str(d) for d in dirs if str(d).rstrip("\\/") not in normalized]
+        if add:
+            os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(add + current)
+    return dirs
+
+
+def tela_working_dir() -> Path:
+    return TELA_EXE.parent if TELA_EXE.is_file() else DEFAULT_CONTEXT.BIN_DIR
+
+
+def no_window_flags() -> int:
+    return getattr(__import__("subprocess"), "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
+
 _UVICORN_SERVER: Any = None
 _EXIT_CODE_OVERRIDE: int = 0
 
@@ -135,6 +201,9 @@ STUDIO_DIR = DEFAULT_CONTEXT.STUDIO_DIR
 ROOT_DIR = DEFAULT_CONTEXT.ROOT_DIR
 BIN_DIR = DEFAULT_CONTEXT.BIN_DIR
 TELA_EXE = DEFAULT_CONTEXT.TELA_EXE
+TELA_EXE = resolve_tela_executable()
+DEFAULT_CONTEXT.TELA_EXE = TELA_EXE
+ensure_tela_library_path()
 OUTPUT_DIR = DEFAULT_CONTEXT.OUTPUT_DIR
 UPLOAD_DIR = DEFAULT_CONTEXT.UPLOAD_DIR
 CONFIG_FILE = DEFAULT_CONTEXT.CONFIG_FILE

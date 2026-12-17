@@ -6,6 +6,11 @@
 
 ---
 
+## 未发布 / Unreleased
+
+- **Linux 适配**：新增 `启动Tela创作中台.sh` 与 `studio/bootstrap.sh`，支持 Linux 引擎发现（`TELA_ROOT` / `TELA_EXE`）、隔离依赖、原生桌面集成、平台感知更新与 FFmpeg 支持。
+
+<<<<<<< HEAD
 ## v0.5.3（2026-12-16）
 
 ### 提示词 `@` 自动补全、全站布局加固与社区 PR/Issue 合入
@@ -333,6 +338,11 @@
 - **社区 Issue 与 PR 修复（[Issue #7](https://github.com/panxxpan/Tela-H3-Studio/issues/7)、[PR #10](https://github.com/panxxpan/Tela-H3-Studio/pull/10)、[PR #11](https://github.com/panxxpan/Tela-H3-Studio/pull/11)）**：修正 8 步 FL2VA 加速 LoRA 默认主文件名（`_v1.0_comfyui_bf16`）；4 处 LLM 对话补全接口支持推理模型 `max_completion_tokens` 与 `temperature` 受限回退；合并繁體中文多语言支持（`@BIGWOO`）。
 
 ---
+=======
+## 未发布 / Unreleased
+
+- **Linux 适配**：新增 `启动Tela创作中台.sh` 与 `studio/bootstrap.sh`，自动寻找 Python 3.9+、隔离安装依赖、发现 Linux 版 tela 引擎（支持 `TELA_ROOT` / `TELA_EXE` 指定）并注入 `LD_LIBRARY_PATH`；后端引擎发现、CUDA/驱动检测、内存信息、文件夹选择、打开输出目录、FFmpeg 修复与更新包平台选择均支持 Linux，原有 Windows 行为保持不变。
+>>>>>>> 189f88f (feat(linux): add Linux launcher, engine discovery and cross-platform support)
 
 ## v0.3.9 (2026-12-06)
 

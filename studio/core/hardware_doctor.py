@@ -766,11 +766,28 @@ def get_host_memory_info() -> dict[str, float]:
             pass
     else:
         try:
+            meminfo: dict[str, float] = {}
+            with open("/proc/meminfo", "r", encoding="utf-8", errors="replace") as mf:
+                for raw_line in mf:
+                    key, _, rest = raw_line.partition(":")
+                    if key in ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree"):
+                        meminfo[key] = float(rest.strip().split()[0]) / (1024**2)
+            if meminfo.get("MemTotal"):
+                info["ram_total_gb"] = round(meminfo["MemTotal"], 1)
+                info["ram_avail_gb"] = round(meminfo.get("MemAvailable", 0.0), 1)
+                info["commit_total_gb"] = round(meminfo["MemTotal"] + meminfo.get("SwapTotal", 0.0), 1)
+                info["commit_avail_gb"] = round(meminfo.get("MemAvailable", 0.0) + meminfo.get("SwapFree", 0.0), 1)
+                info["pagefile_gb"] = round(meminfo.get("SwapTotal", 0.0), 1)
+                return info
+        except (OSError, ValueError, IndexError):
+            pass
+        try:
             pages = os_mod.sysconf("SC_PHYS_PAGES")
             page_size = os_mod.sysconf("SC_PAGE_SIZE")
             total = round((pages * page_size) / (1024**3), 1)
             info["ram_total_gb"] = total
             info["commit_total_gb"] = total
+            info["commit_avail_gb"] = total
         except Exception:
             pass
     return info

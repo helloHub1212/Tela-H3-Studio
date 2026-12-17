@@ -63,9 +63,32 @@ router = APIRouter()
 def api_pick_folder(request: Request) -> dict[str, str]:
     os_mod = app_attr("os", os)
     sub_mod = app_attr("subprocess", subprocess)
-    if os_mod.name != "nt":
-        return {"path": ""}
     title = message("请选择文件夹", request_language(request.headers.get("accept-language", ""))).replace("'", "''")
+    if os_mod.name != "nt":
+        import shutil
+        for exe, args in (
+            ("zenity", ["--file-selection", "--directory", "--title", title]),
+            ("kdialog", ["--getexistingdirectory", title]),
+            ("yad", ["--file-selection", "--directory", "--title", title]),
+        ):
+            found = shutil.which(exe)
+            if not found:
+                continue
+            try:
+                proc = sub_mod.run(
+                    [found, *args],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=120,
+                )
+                path = (proc.stdout or "").strip()
+                if proc.returncode == 0 and path:
+                    return {"path": path}
+            except Exception:
+                continue
+        return {"path": ""}
     ps_script = (
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
         "Add-Type -AssemblyName System.Windows.Forms; "

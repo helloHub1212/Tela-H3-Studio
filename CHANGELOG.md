@@ -6,6 +6,11 @@ All notable changes to **Tela Studio** are documented in this file.
 
 ---
 
+## Unreleased
+
+- **Linux support**: Added `启动Tela创作中台.sh` and `studio/bootstrap.sh`, Linux engine discovery with `TELA_ROOT` / `TELA_EXE`, isolated dependencies, native desktop integration, platform-aware updates and FFmpeg support.
+
+<<<<<<< HEAD
 ## v0.5.3 (2026-12-16)
 
 ### Prompt `@` Autocomplete, Global Layout Hardening & Community PR/Issue Integrations
@@ -337,6 +342,11 @@ Special thanks to everyone who contributed issue reports, root-cause diagnostics
 - **Upstream Community Fixes ([Issue #7](https://github.com/panxxpan/Tela-H3-Studio/issues/7), [PR #10](https://github.com/panxxpan/Tela-H3-Studio/pull/10), [PR #11](https://github.com/panxxpan/Tela-H3-Studio/pull/11))**: Fixed `lora_lightx2v_fl2va_8step` primary filename (`minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors`), added `max_completion_tokens` / `temperature` compatibility across all 4 LLM endpoints, ensured Swap AI prompt expansion placement and video autoplay controls, and added Traditional Chinese localization support (`@BIGWOO`).
 
 ---
+=======
+## Unreleased
+
+- **Linux support**: Added `启动Tela创作中台.sh` and `studio/bootstrap.sh` to locate Python 3.9+, install dependencies in an isolated folder, discover the Linux tela engine (`TELA_ROOT` / `TELA_EXE` overrides supported) and inject `LD_LIBRARY_PATH`. Engine discovery, CUDA/driver checks, memory info, native folder picker, output-folder opening, FFmpeg repair and platform-aware release selection now work on Linux, with Windows behaviour preserved.
+>>>>>>> 189f88f (feat(linux): add Linux launcher, engine discovery and cross-platform support)
 
 ## v0.3.9 (2026-12-06)
 
